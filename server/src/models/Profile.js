@@ -157,3 +157,25 @@ profileSchema.index({
   'experience.title': 'text',
 });
 
+export function computeProfileStrength(profile) {
+  let score = 15; // Base account
+  if (profile.avatarUrl) score += 10;
+  if (profile.bannerUrl) score += 5;
+  if (profile.headline && profile.headline !== 'Member at CareerLoom') score += 10;
+  if (profile.about && profile.about.length >= 40) score += 10;
+  if (profile.location) score += 5;
+  if (profile.industry) score += 5;
+  if (profile.experience?.length > 0) score += 15;
+  if (profile.education?.length > 0) score += 10;
+  if (profile.skills?.length >= 3) score += 10;
+  else if (profile.skills?.length > 0) score += 5;
+  if (profile.projects?.length > 0 || profile.certifications?.length > 0) score += 5;
+  return Math.min(100, score);
+}
+
+profileSchema.pre('validate', function () {
+  this.fullName = `${this.firstName || ''} ${this.lastName || ''}`.trim();
+  this.profileStrength = computeProfileStrength(this);
+});
+
+export const Profile = mongoose.model('Profile', profileSchema);
