@@ -63,3 +63,97 @@ const projectSchema = new mongoose.Schema(
   },
   { _id: true }
 );
+
+const languageSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true },
+    proficiency: {
+      type: String,
+      enum: ['Elementary', 'Limited Working', 'Professional Working', 'Full Professional', 'Native or Bilingual'],
+      default: 'Professional Working',
+    },
+  },
+  { _id: true }
+);
+
+const featuredSchema = new mongoose.Schema(
+  {
+    type: { type: String, enum: ['post', 'link', 'media'], default: 'link' },
+    title: { type: String, required: true, trim: true },
+    description: { type: String, default: '' },
+    url: { type: String, default: '' },
+    postId: { type: mongoose.Schema.Types.ObjectId, ref: 'Post', default: null },
+    thumbnailUrl: { type: String, default: '' },
+  },
+  { _id: true }
+);
+
+const skillSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true },
+    endorsementsCount: { type: Number, default: 0 },
+  },
+  { _id: true }
+);
+
+const profileSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+      unique: true,
+      index: true,
+    },
+    firstName: { type: String, required: true, trim: true },
+    lastName: { type: String, required: true, trim: true },
+    fullName: { type: String, required: true, trim: true, index: true },
+    slug: { type: String, required: true, unique: true, lowercase: true, index: true },
+    pronouns: { type: String, default: '' },
+    avatarUrl: { type: String, default: '' },
+    bannerUrl: { type: String, default: '' },
+    headline: { type: String, default: 'Member at CareerLoom', maxlength: 220 },
+    about: { type: String, default: '', maxlength: 2600 },
+    location: { type: String, default: '' },
+    industry: { type: String, default: '' },
+    website: { type: String, default: '' },
+    phone: { type: String, default: '' },
+    birthday: { type: String, default: '' }, // MM-DD for catch-up reminders
+    openToWork: {
+      enabled: { type: Boolean, default: false },
+      roles: [{ type: String, trim: true }],
+      locations: [{ type: String, trim: true }],
+      visibility: { type: String, enum: ['all', 'recruiters'], default: 'all' },
+    },
+    openToHire: {
+      enabled: { type: Boolean, default: false },
+      roles: [{ type: String, trim: true }],
+    },
+    creatorMode: { type: Boolean, default: false },
+    creatorTopics: [{ type: String, trim: true }],
+    featured: [featuredSchema],
+    experience: [experienceSchema],
+    education: [educationSchema],
+    certifications: [certificationSchema],
+    projects: [projectSchema],
+    languages: [languageSchema],
+    skills: [skillSchema],
+    followersCount: { type: Number, default: 0 },
+    connectionsCount: { type: Number, default: 0 },
+    profileViewsCount: { type: Number, default: 0 },
+    profileStrength: { type: Number, default: 25 },
+  },
+  { timestamps: true }
+);
+
+profileSchema.index({
+  fullName: 'text',
+  headline: 'text',
+  about: 'text',
+  industry: 'text',
+  location: 'text',
+  'skills.name': 'text',
+  'experience.company': 'text',
+  'experience.title': 'text',
+});
+
