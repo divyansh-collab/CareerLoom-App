@@ -56,3 +56,64 @@ export const changePasswordSchema = z.object({
   newPassword: passwordField,
 });
 
+export const settingsSchema = z.object({
+  privacy: z
+    .object({
+      profileVisibility: z.enum(['public', 'connections', 'private']).optional(),
+      showEmail: z.enum(['everyone', 'connections', 'only_me']).optional(),
+      showConnections: z.enum(['everyone', 'connections', 'only_me']).optional(),
+      allowAnonymousViews: z.boolean().optional(),
+      allowMessagesFrom: z.enum(['everyone', 'connections']).optional(),
+    })
+    .optional(),
+  notifications: z
+    .object({
+      reactions: z.boolean().optional(),
+      comments: z.boolean().optional(),
+      mentions: z.boolean().optional(),
+      connections: z.boolean().optional(),
+      messages: z.boolean().optional(),
+      jobs: z.boolean().optional(),
+      profileViews: z.boolean().optional(),
+    })
+    .optional(),
+  theme: z.enum(['light', 'dark']).optional(),
+});
+
+export const premiumSchema = z.object({
+  tier: z.enum(['free', 'pro', 'recruiter']),
+});
+
+export const profileUpdateSchema = z.object({
+  firstName: z.string().trim().min(1).max(60).optional(),
+  lastName: z.string().trim().min(1).max(60).optional(),
+  pronouns: z.string().trim().max(40).optional(),
+  headline: z.string().trim().max(220).optional(),
+  about: z.string().trim().max(2600).optional(),
+  location: z.string().trim().max(120).optional(),
+  industry: z.string().trim().max(120).optional(),
+  website: safeUrl.optional(),
+  phone: z.string().trim().max(40).optional(),
+  birthday: z.string().trim().max(10).optional(),
+  openToWork: z
+    .object({
+      enabled: z.boolean().optional(),
+      roles: z.array(z.string().trim().max(80)).max(10).optional(),
+      locations: z.array(z.string().trim().max(80)).max(10).optional(),
+      visibility: z.enum(['all', 'recruiters']).optional(),
+    })
+    .optional(),
+  openToHire: z
+    .object({
+      enabled: z.boolean().optional(),
+      roles: z.array(z.string().trim().max(80)).max(10).optional(),
+    })
+    .optional(),
+  creatorMode: z.boolean().optional(),
+  creatorTopics: z.array(z.string().trim().max(40)).max(10).optional(),
+});
+
+export const reactionSchema = z.object({
+  type: z.enum(['like', 'celebrate', 'support', 'love', 'insightful', 'funny']),
+});
+
