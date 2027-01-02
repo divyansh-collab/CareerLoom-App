@@ -222,3 +222,94 @@ export const respondToRequest = asyncHandler(async (req, res) => {
   res.json({ success: true, connection: conn });
 });
 
+export const removeConnection = asyncHandler(async (req, res) => {
+  const conn = await Connection.findOne({
+    _id: req.params.connectionId,
+    $or: [{ requester: req.user._id }, { recipient: req.user._id }],
+  });
+  if (!conn) throw new AppError('Connection not found.', 404);
+  const { requester, recipient, status } = conn;
+  await conn.deleteOne();
+  if (status === 'accepted') {
+    await syncConnectionCounts(requester, recipient);
+  }
+  res.json({ success: true, message: 'Connection removed.' });
+});
+
+export const toggleFollow = asyncHandler(async (req, res) => {
+  const { targetType, targetId = null, targetTag = null } = req.body;
+  if (!['user', 'company', 'hashtag'].includes(targetType)) {
+    throw new AppError('Invalid follow target.', 400);
+  }
+
+  if (targetType === 'user') {
+    if (!targetId || !mongoose.Types.ObjectId.isValid(targetId)) throw new AppError('Invalid user ID.', 400);
+    if (String(targetId) === String(req.user._id)) throw new AppError('Cannot follow yourself.', 400);
+    if (await isBlockedBetween(req.user._id, targetId)) {
+      throw new AppError('Cannot follow this user.', 403, 'FORBIDDEN');
+    }
+    const exists = await User.exists({ _id: targetId });
+    if (!exists) throw new AppError('User not found.', 404);
+  }
+
+  if (targetType === 'company') {
+    if (!targetId || !mongoose.Types.ObjectId.isValid(targetId)) throw new AppError('Invalid company ID.', 400);
+    const exists = await Company.exists({ _id: targetId });
+    if (!exists) throw new AppError('Company not found.', 404);
+  }
+
+  const normalizedTag =
+    targetType === 'hashtag'
+      ? asString(targetTag).toLowerCase().replace(/^#/, '').replace(/[^a-z0-9_]/g, '').slice(0, 50)
+      : null;
+  if (targetType === 'hashtag' && !normalizedTag) {
+    throw new AppError('Invalid hashtag.', 400);
+  }
+
+  const filter = {
+    follower: req.user._id,
+    targetType,
+    targetId: targetType === 'hashtag' ? null : targetId,
+    targetTag: normalizedTag,
+  };
+
+  const existing = await Follow.findOne(filter);
+  let isFollowing;
+  if (existing) {
+    await existing.deleteOne();
+    isFollowing = false;
+  } else {
+    await Follow.create(filter);
+    isFollowing = true;
+  }
+
+  if (targetType === 'user' && targetId) {
+    const count = await Follow.countDocuments({ targetType: 'user', targetId });
+    await Profile.updateOne({ userId: targetId }, { followersCount: count });
+    if (isFollowing) {
+      const actorProf = await Profile.findOne({ userId: req.user._id }).select('fullName').lean();
+      await createNotification({
+        recipientId: targetId,
+        actorId: req.user._id,
+        type: 'follow',
+        entityType: 'profile',
+        entityId: req.user._id,
+        message: `${actorProf?.fullName || 'Someone'} started following you`,
+        link: '/network',
+      });
+    }
+  } else if (targetType === 'company' && targetId) {
+    const count = await Follow.countDocuments({ targetType: 'company', targetId });
+    await Company.updateOne({ _id: targetId }, { followersCount: count });
+  } else if (targetType === 'hashtag' && normalizedTag) {
+    const count = await Follow.countDocuments({ targetType: 'hashtag', targetTag: normalizedTag });
+    await Hashtag.findOneAndUpdate(
+      { tag: normalizedTag },
+      { $set: { followersCount: count } },
+      { upsert: true }
+    );
+  }
+
+  res.json({ success: true, isFollowing });
+});
+
