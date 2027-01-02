@@ -221,3 +221,75 @@ export async function getFeed({
         },
       ];
     }
+
+    const docs = await Post.find(match)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(safeLimit + 1)
+      .lean();
+
+    const hasMore = docs.length > safeLimit;
+    const pageDocs = hasMore ? docs.slice(0, safeLimit) : docs;
+    const items = await enrichPosts(pageDocs, viewerId);
+    const last = pageDocs[pageDocs.length - 1];
+    const nextCursor = hasMore && last ? encodeCursor({ createdAt: last.createdAt, id: last._id }) : null;
+    return { items, nextCursor, hasMore };
+  }
+
+  // Ranked "Top" feed aggregation pipeline
+  const connOids = visibleConnectionIds;
+  const followUserOids = [...rel.followedUserIds].map(toObjectId).filter(Boolean);
+  const followCompanyOids = [...rel.followedCompanyIds].map(toObjectId).filter(Boolean);
+  const viewerOid = viewerId ? toObjectId(viewerId) : null;
+  const now = new Date();
+
+  const pipeline = [
+    { $match: match },
+    {
+      $addFields: {
+        ageHours: {
+          $max: [0.5, { $divide: [{ $subtract: [now, '$createdAt'] }, 3600000] }],
+        },
+        affinityBoost: {
+          $add: [
+            viewerOid ? { $cond: [{ $eq: ['$authorId', viewerOid] }, 4, 0] } : 0,
+            connOids.length ? { $cond: [{ $in: ['$authorId', connOids] }, 8, 0] } : 0,
+            followUserOids.length ? { $cond: [{ $in: ['$authorId', followUserOids] }, 5, 0] } : 0,
+            followCompanyOids.length ? { $cond: [{ $in: ['$companyId', followCompanyOids] }, 4, 0] } : 0,
+          ],
+        },
+        engagementScore: {
+          $add: [
+            { $multiply: [{ $ifNull: ['$reactionsTotal', 0] }, 1.5] },
+            { $multiply: [{ $ifNull: ['$commentsCount', 0] }, 3] },
+            { $multiply: [{ $ifNull: ['$repostsCount', 0] }, 2.5] },
+          ],
+        },
+      },
+    },
+    {
+      $addFields: {
+        rankScore: {
+          $divide: [
+            { $add: [5, '$affinityBoost', '$engagementScore'] },
+            { $pow: [{ $add: [1, { $divide: ['$ageHours', 24] }] }, 0.8] },
+          ],
+        },
+      },
+    },
+  ];
+
+  // Keyset pagination on offset-free cursor (simple score+id or skip fallback for stable Top feed)
+  const skip = decoded?.skip ? Number(decoded.skip) : 0;
+  pipeline.push(
+    { $sort: { rankScore: -1, createdAt: -1, _id: -1 } },
+    { $skip: skip },
+    { $limit: safeLimit + 1 }
+  );
+
+  const docs = await Post.aggregate(pipeline);
+  const hasMore = docs.length > safeLimit;
+  const pageDocs = hasMore ? docs.slice(0, safeLimit) : docs;
+  const items = await enrichPosts(pageDocs, viewerId);
+  const nextCursor = hasMore ? encodeCursor({ skip: skip + safeLimit }) : null;
+  return { items, nextCursor, hasMore };
+}
