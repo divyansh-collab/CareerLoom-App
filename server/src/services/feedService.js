@@ -58,3 +58,93 @@ export async function getRelationshipFilters(viewerId) {
  * original reposted post, viewer's reaction, bookmark status, and poll vote choice.
  * Avoids N+1 queries completely.
  */
+export async function enrichPosts(posts, viewerId = null) {
+  if (!posts.length) return [];
+
+  const postIds = posts.map((p) => p._id);
+  const originalIds = [...new Set(posts.map((p) => p.originalPostId).filter(Boolean).map(String))];
+
+  const originalPosts = originalIds.length
+    ? await Post.find({ _id: { $in: originalIds }, isDeleted: false }).lean()
+    : [];
+  const originalMap = new Map(originalPosts.map((p) => [String(p._id), p]));
+
+  const allPosts = [...posts, ...originalPosts];
+  const authorIds = [...new Set(allPosts.map((p) => String(p.authorId)))];
+  const companyIds = [...new Set(allPosts.map((p) => p.companyId).filter(Boolean).map(String))];
+  const groupIds = [...new Set(allPosts.map((p) => p.groupId).filter(Boolean).map(String))];
+  const newsletterIds = [...new Set(allPosts.map((p) => p.newsletterId).filter(Boolean).map(String))];
+
+  const [profiles, companies, groups, newsletters, viewerReactions, viewerSaves] = await Promise.all([
+    Profile.find({ userId: { $in: authorIds } })
+      .select('userId firstName lastName fullName slug avatarUrl headline openToWork openToHire creatorMode followersCount')
+      .lean(),
+    companyIds.length
+      ? Company.find({ _id: { $in: companyIds } }).select('name slug logoUrl industry verified followersCount').lean()
+      : [],
+    groupIds.length
+      ? Group.find({ _id: { $in: groupIds } }).select('name slug privacy coverUrl').lean()
+      : [],
+    newsletterIds.length
+      ? Newsletter.find({ _id: { $in: newsletterIds } }).select('title slug cadence').lean()
+      : [],
+    viewerId
+      ? Reaction.find({ targetType: 'post', targetId: { $in: postIds }, userId: viewerId }).select('targetId type').lean()
+      : [],
+    viewerId
+      ? SavedItem.find({ itemType: 'post', itemId: { $in: postIds }, userId: viewerId }).select('itemId').lean()
+      : [],
+  ]);
+
+  const profileMap = new Map(profiles.map((p) => [String(p.userId), p]));
+  const companyMap = new Map(companies.map((c) => [String(c._id), c]));
+  const groupMap = new Map(groups.map((g) => [String(g._id), g]));
+  const newsletterMap = new Map(newsletters.map((n) => [String(n._id), n]));
+  const reactionMap = new Map(viewerReactions.map((r) => [String(r.targetId), r.type]));
+  const savedSet = new Set(viewerSaves.map((s) => String(s.itemId)));
+
+  const formatOne = (p) => {
+    const myVote =
+      viewerId && p.poll?.voters
+        ? p.poll.voters.find((v) => String(v.userId) === String(viewerId))?.optionId || null
+        : null;
+    const poll =
+      p.poll && p.poll.options?.length
+        ? {
+            question: p.poll.question,
+            expiresAt: p.poll.expiresAt,
+            options: p.poll.options,
+            totalVotes: p.poll.options.reduce((sum, o) => sum + (o.votesCount || 0), 0),
+            myVote: myVote ? String(myVote) : null,
+          }
+        : null;
+
+    const { poll: _omitPoll, ...rest } = p;
+    return {
+      ...rest,
+      poll,
+      author: profileMap.get(String(p.authorId)) || null,
+      company: p.companyId ? companyMap.get(String(p.companyId)) || null : null,
+      group: p.groupId ? groupMap.get(String(p.groupId)) || null : null,
+      newsletter: p.newsletterId ? newsletterMap.get(String(p.newsletterId)) || null : null,
+      myReaction: reactionMap.get(String(p._id)) || null,
+      isSaved: savedSet.has(String(p._id)),
+    };
+  };
+
+  return posts.map((p) => {
+    const enriched = formatOne(p);
+    if (p.originalPostId) {
+      const orig = originalMap.get(String(p.originalPostId));
+      enriched.originalPost = orig ? formatOne(orig) : null;
+    }
+    return enriched;
+  });
+}
+
+/**
+ * Fetches home feed using MongoDB aggregation with transparent ranking score:
+ * score = affinityBoost (connection=8, following=5, own=4)
+ *       + engagementBoost (reactions*1.5 + comments*3 + reposts*2.5)
+ *       + recencyDecay (freshness within 14 days via exponential-like formula)
+ */
