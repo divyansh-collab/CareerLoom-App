@@ -365,3 +365,128 @@ export const toggleEndorsement = asyncHandler(async (req, res) => {
   res.json({ success: true, endorsed, endorsementsCount: skill.endorsementsCount });
 });
 
+export const createRecommendation = asyncHandler(async (req, res) => {
+  const recipientId = req.params.userId;
+  if (!mongoose.Types.ObjectId.isValid(recipientId)) throw new AppError('Invalid user ID.', 400);
+  if (String(recipientId) === String(req.user._id)) {
+    throw new AppError('You cannot recommend yourself.', 400);
+  }
+  if (await checkBlocked(req.user._id, recipientId)) {
+    throw new AppError('Cannot interact with this profile.', 403, 'PROFILE_BLOCKED');
+  }
+  const { relationship, positionAtTime, text } = req.body;
+  const recipientProfile = await Profile.findOne({ userId: recipientId }).select('slug').lean();
+  if (!recipientProfile) throw new AppError('Profile not found.', 404);
+
+  const rec = await Recommendation.create({
+    recipientId,
+    authorId: req.user._id,
+    relationship,
+    positionAtTime: positionAtTime || '',
+    text,
+    status: 'pending',
+  });
+
+  const actorProf = await Profile.findOne({ userId: req.user._id }).select('fullName').lean();
+  await createNotification({
+    recipientId,
+    actorId: req.user._id,
+    type: 'recommendation',
+    entityType: 'recommendation',
+    entityId: rec._id,
+    message: `${actorProf?.fullName || 'Someone'} wrote a recommendation for you`,
+    link: `/in/${recipientProfile.slug}`,
+  });
+
+  res.status(201).json({ success: true, recommendation: rec });
+});
+
+export const updateRecommendationStatus = asyncHandler(async (req, res) => {
+  const { status } = req.body;
+  const rec = await Recommendation.findOne({ _id: req.params.id, recipientId: req.user._id });
+  if (!rec) throw new AppError('Recommendation not found.', 404);
+  rec.status = status;
+  await rec.save();
+  res.json({ success: true, recommendation: rec });
+});
+
+export const getProfileActivity = asyncHandler(async (req, res) => {
+  const profile = await findProfileBySlugOrId(req.params.slugOrId);
+  if (!profile) throw new AppError('Profile not found.', 404);
+
+  const viewerId = req.user?._id;
+  const isOwner = Boolean(viewerId && String(viewerId) === String(profile.userId));
+  if (!isOwner) {
+    if (await checkBlocked(viewerId, profile.userId)) {
+      throw new AppError('Activity unavailable.', 403, 'PROFILE_BLOCKED');
+    }
+    const owner = await User.findById(profile.userId).select('settings.privacy.profileVisibility').lean();
+    const vis = owner?.settings?.privacy?.profileVisibility || 'public';
+    if (vis === 'private') return res.json({ success: true, tab: req.query.tab || 'posts', items: [] });
+    if (vis === 'connections') {
+      const conn = viewerId
+        ? await Connection.exists({
+            status: 'accepted',
+            $or: [
+              { requester: viewerId, recipient: profile.userId },
+              { requester: profile.userId, recipient: viewerId },
+            ],
+          })
+        : null;
+      if (!conn) return res.json({ success: true, tab: req.query.tab || 'posts', items: [] });
+    }
+  }
+
+  const tab = req.query.tab || 'posts';
+
+  if (tab === 'comments') {
+    const comments = await Comment.find({ authorId: profile.userId, isDeleted: false })
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .populate({
+        path: 'postId',
+        match: { visibility: 'anyone', groupId: null, isDeleted: false },
+        select: 'content type authorId createdAt',
+      })
+      .lean();
+    return res.json({ success: true, tab, items: comments.filter((c) => c.postId) });
+  }
+
+  const feed = await getFeed({
+    viewerId,
+    sort: 'recent',
+    authorId: profile.userId,
+    limit: 15,
+  });
+  return res.json({ success: true, tab: 'posts', ...feed });
+});
+
+export const getMyProfileViews = asyncHandler(async (req, res) => {
+  const views = await ProfileView.find({ profileOwnerId: req.user._id })
+    .sort({ viewedAt: -1 })
+    .limit(40)
+    .lean();
+
+  const viewerIds = [...new Set(views.map((v) => v.viewerId).filter(Boolean).map(String))];
+  const viewerProfiles = viewerIds.length
+    ? await Profile.find({ userId: { $in: viewerIds } })
+        .select('userId fullName slug avatarUrl headline industry')
+        .lean()
+    : [];
+  const profileMap = new Map(viewerProfiles.map((p) => [String(p.userId), p]));
+  const isPremium = req.user.premiumTier !== 'free' || req.user.role === 'admin';
+
+  const items = views.map((v, idx) => {
+    const reveal = !v.isAnonymous && (isPremium || idx < 3);
+    return {
+      _id: v._id,
+      viewedAt: v.viewedAt,
+      isAnonymous: v.isAnonymous,
+      locked: !v.isAnonymous && !reveal,
+      viewer: reveal && v.viewerId ? profileMap.get(String(v.viewerId)) || null : null,
+    };
+  });
+
+  res.json({ success: true, total: views.length, isPremium, items });
+});
+
