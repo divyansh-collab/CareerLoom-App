@@ -47,3 +47,55 @@ export const listReports = asyncHandler(async (req, res) => {
   });
 });
 
+export const resolveReport = asyncHandler(async (req, res) => {
+  const { status, resolutionNote = '', removeTarget = false } = req.body;
+  const report = await Report.findById(req.params.id);
+  if (!report) throw new AppError('Report not found.', 404);
+
+  report.status = status;
+  report.resolutionNote = resolutionNote;
+  report.resolvedBy = req.user._id;
+  report.resolvedAt = new Date();
+  await report.save();
+
+  if (removeTarget) {
+    if (report.targetType === 'post') await Post.updateOne({ _id: report.targetId }, { $set: { isDeleted: true } });
+    if (report.targetType === 'comment') await Comment.updateOne({ _id: report.targetId }, { $set: { isDeleted: true } });
+    if (report.targetType === 'job') await Job.updateOne({ _id: report.targetId }, { $set: { status: 'closed' } });
+    if (report.targetType === 'user' && String(report.targetId) !== String(req.user._id)) {
+      await User.updateOne(
+        { _id: report.targetId },
+        { $set: { status: 'suspended', suspensionReason: resolutionNote || 'Policy violation' } }
+      );
+      await Session.updateMany({ userId: report.targetId, revokedAt: null }, { $set: { revokedAt: new Date() } });
+      disconnectUserSockets(report.targetId);
+    }
+  }
+
+  await AuditLog.create({
+    actorId: req.user._id,
+    action: `report_${status}`,
+    targetType: report.targetType,
+    targetId: report.targetId,
+    meta: { reportId: report._id, removeTarget, resolutionNote },
+  });
+
+  res.json({ success: true, report });
+});
+
+export const listAdminUsers = asyncHandler(async (req, res) => {
+  const users = await User.find()
+    .sort({ createdAt: -1 })
+    .select('email role status premiumTier isVerified suspensionReason createdAt lastSeen')
+    .limit(100)
+    .lean();
+  const profiles = await Profile.find({ userId: { $in: users.map((u) => u._id) } })
+    .select('userId fullName slug avatarUrl headline')
+    .lean();
+  const pMap = new Map(profiles.map((p) => [String(p.userId), p]));
+  res.json({
+    success: true,
+    users: users.map((u) => ({ ...u, profile: pMap.get(String(u._id)) || null })),
+  });
+});
+
