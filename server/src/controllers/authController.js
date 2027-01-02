@@ -159,3 +159,60 @@ export const refresh = asyncHandler(async (req, res) => {
   res.json({ success: true, accessToken, ...payload });
 });
 
+export const logout = asyncHandler(async (req, res) => {
+  const token = req.cookies?.[REFRESH_COOKIE_NAME];
+  if (token && typeof token === 'string') {
+    await Session.updateOne({ tokenHash: hashOpaqueToken(token) }, { $set: { revokedAt: new Date() } });
+  }
+  res.clearCookie(REFRESH_COOKIE_NAME, { path: '/api/auth' });
+  res.json({ success: true, message: 'Signed out successfully.' });
+});
+
+export const me = asyncHandler(async (req, res) => {
+  const payload = await formatAuthUser(req.user);
+  res.json({ success: true, ...payload });
+});
+
+export const verifyEmail = asyncHandler(async (req, res) => {
+  const { token } = req.body;
+  const user = await User.findOne({
+    verifyTokenHash: hashOpaqueToken(token),
+    verifyTokenExpiresAt: { $gt: new Date() },
+  }).select('+verifyTokenHash +verifyTokenExpiresAt');
+
+  if (!user) {
+    throw new AppError('Verification link is invalid or expired.', 400, 'INVALID_TOKEN');
+  }
+
+  user.isVerified = true;
+  user.verifyTokenHash = undefined;
+  user.verifyTokenExpiresAt = undefined;
+  await user.save();
+
+  res.json({ success: true, message: 'Email verified successfully.' });
+});
+
+export const forgotPassword = asyncHandler(async (req, res) => {
+  const email = req.body.email.toLowerCase().trim();
+  const user = await User.findOne({ email });
+  let devResetToken;
+  if (user) {
+    const rawToken = generateOpaqueToken(32);
+    user.resetTokenHash = hashOpaqueToken(rawToken);
+    user.resetTokenExpiresAt = new Date(Date.now() + 60 * 60 * 1000);
+    await user.save();
+    devResetToken = rawToken;
+    await sendMail({
+      to: email,
+      subject: `Reset your ${env.APP_NAME} password`,
+      text: 'Use this link within 1 hour to reset your password.',
+      url: `${env.CLIENT_URL}/reset-password?token=${rawToken}`,
+    });
+  }
+  res.json({
+    success: true,
+    message: 'If an account matches that email, a reset link has been sent.',
+    ...(!env.isProd && devResetToken ? { devResetToken } : {}),
+  });
+});
+
