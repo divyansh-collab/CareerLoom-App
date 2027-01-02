@@ -380,3 +380,43 @@ export const reactToPost = asyncHandler(async (req, res) => {
   });
 });
 
+export const votePoll = asyncHandler(async (req, res) => {
+  const { optionId } = req.body;
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false });
+  if (!post || !post.poll?.options?.length) throw new AppError('Poll not found.', 404);
+  if (!(await canViewPost(post, req.user))) {
+    throw new AppError('Cannot vote in this poll.', 403, 'FORBIDDEN');
+  }
+  if (post.poll.expiresAt && new Date(post.poll.expiresAt) < new Date()) {
+    throw new AppError('This poll has closed.', 400);
+  }
+  const option = post.poll.options.id(optionId);
+  if (!option) throw new AppError('Poll option not found.', 404);
+
+  const existingVote = post.poll.voters.find((v) => String(v.userId) === String(req.user._id));
+  if (existingVote) {
+    if (String(existingVote.optionId) !== String(optionId)) {
+      const prevOpt = post.poll.options.id(existingVote.optionId);
+      if (prevOpt) prevOpt.votesCount = Math.max(0, prevOpt.votesCount - 1);
+      existingVote.optionId = optionId;
+      option.votesCount += 1;
+      await post.save();
+    }
+  } else {
+    post.poll.voters.push({ userId: req.user._id, optionId });
+    option.votesCount += 1;
+    await post.save();
+  }
+
+  res.json({
+    success: true,
+    poll: {
+      question: post.poll.question,
+      expiresAt: post.poll.expiresAt,
+      options: post.poll.options,
+      totalVotes: post.poll.options.reduce((s, o) => s + o.votesCount, 0),
+      myVote: String(optionId),
+    },
+  });
+});
+
