@@ -313,3 +313,65 @@ export const toggleFollow = asyncHandler(async (req, res) => {
   res.json({ success: true, isFollowing });
 });
 
+export const getFollowingAndFollowers = asyncHandler(async (req, res) => {
+  const userId = req.user._id;
+  const [followingDocs, followerDocs] = await Promise.all([
+    Follow.find({ follower: userId }).lean(),
+    Follow.find({ targetType: 'user', targetId: userId }).lean(),
+  ]);
+
+  const followingUserIds = followingDocs.filter((f) => f.targetType === 'user').map((f) => f.targetId);
+  const followingCompanyIds = followingDocs.filter((f) => f.targetType === 'company').map((f) => f.targetId);
+  const followingTags = followingDocs.filter((f) => f.targetType === 'hashtag').map((f) => f.targetTag);
+  const followerUserIds = followerDocs.map((f) => f.follower);
+
+  const [followingUsers, followingCompanies, followers] = await Promise.all([
+    Profile.find({ userId: { $in: followingUserIds } }).select('userId fullName slug avatarUrl headline').lean(),
+    Company.find({ _id: { $in: followingCompanyIds } }).select('name slug logoUrl industry followersCount').lean(),
+    Profile.find({ userId: { $in: followerUserIds } }).select('userId fullName slug avatarUrl headline').lean(),
+  ]);
+
+  res.json({
+    success: true,
+    followingUsers,
+    followingCompanies,
+    followingTags,
+    followers,
+  });
+});
+
+export const getPeopleSuggestions = asyncHandler(async (req, res) => {
+  const limit = Math.min(24, Number(req.query.limit) || 12);
+  const suggestions = await getSuggestions(req.user._id, limit);
+  res.json({ success: true, suggestions });
+});
+
+export const getCatchUps = asyncHandler(async (req, res) => {
+  const connIds = await getAcceptedConnectionIds(req.user._id);
+  const profiles = connIds.length
+    ? await Profile.find({ userId: { $in: connIds } })
+        .select('userId fullName slug avatarUrl headline experience birthday')
+        .lean()
+    : [];
+
+  const monthNow = String(new Date().getMonth() + 1).padStart(2, '0');
+  const catchUps = [];
+  for (const p of profiles) {
+    if (p.birthday && p.birthday.startsWith(`${monthNow}-`)) {
+      catchUps.push({
+        type: 'birthday',
+        user: { userId: p.userId, fullName: p.fullName, slug: p.slug, avatarUrl: p.avatarUrl, headline: p.headline },
+        message: `Wish ${p.fullName} a happy birthday!`,
+      });
+    }
+    const currentRole = p.experience?.find((e) => e.isCurrent);
+    if (currentRole?.startDate?.endsWith(`-${monthNow}`)) {
+      catchUps.push({
+        type: 'anniversary',
+        user: { userId: p.userId, fullName: p.fullName, slug: p.slug, avatarUrl: p.avatarUrl, headline: p.headline },
+        message: `Congratulate ${p.fullName} on their work anniversary at ${currentRole.company}!`,
+      });
+    }
+  }
+  res.json({ success: true, catchUps: catchUps.slice(0, 12) });
+});
