@@ -105,3 +105,59 @@ export async function getSuggestions(viewerId, limit = 10) {
   const mySkills = new Set((viewerProfile?.skills || []).map((s) => s.name.toLowerCase()));
   const myCompanies = new Set((viewerProfile?.experience || []).map((e) => e.company.toLowerCase()));
   const mySchools = new Set((viewerProfile?.education || []).map((e) => e.school.toLowerCase()));
+
+  const scored = candidates.map((p) => {
+    const uid = String(p.userId);
+    const mutualCount = mutualCountMap.get(uid) || 0;
+    const sharedSkills = (p.skills || []).filter((s) => mySkills.has(s.name.toLowerCase())).length;
+    const sharedCompany = (p.experience || []).some((e) => myCompanies.has(e.company.toLowerCase()));
+    const sharedSchool = (p.education || []).some((e) => mySchools.has(e.school.toLowerCase()));
+    const sameIndustry = viewerProfile?.industry && p.industry === viewerProfile.industry;
+
+    let reason = 'Popular on CareerLoom';
+    if (mutualCount > 0) reason = `${mutualCount} mutual connection${mutualCount > 1 ? 's' : ''}`;
+    else if (sharedCompany) reason = 'Worked at a similar company';
+    else if (sharedSchool) reason = 'Attended the same school';
+    else if (sharedSkills > 0) reason = `${sharedSkills} shared skill${sharedSkills > 1 ? 's' : ''}`;
+    else if (sameIndustry) reason = `Also in ${p.industry}`;
+
+    const score =
+      mutualCount * 10 +
+      (sharedCompany ? 8 : 0) +
+      (sharedSchool ? 7 : 0) +
+      sharedSkills * 3 +
+      (sameIndustry ? 4 : 0) +
+      (p.followersCount || 0) * 0.1;
+
+    return {
+      userId: p.userId,
+      fullName: p.fullName,
+      slug: p.slug,
+      avatarUrl: p.avatarUrl,
+      bannerUrl: p.bannerUrl,
+      headline: p.headline,
+      industry: p.industry,
+      location: p.location,
+      openToHire: p.openToHire,
+      openToWork: p.openToWork,
+      mutualCount,
+      isFollowing: followSet.has(uid),
+      reason,
+      score,
+    };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit);
+}
+
+export async function syncConnectionCounts(userIdA, userIdB) {
+  const [countA, countB] = await Promise.all([
+    Connection.countDocuments({ status: 'accepted', $or: [{ requester: userIdA }, { recipient: userIdA }] }),
+    Connection.countDocuments({ status: 'accepted', $or: [{ requester: userIdB }, { recipient: userIdB }] }),
+  ]);
+  await Promise.all([
+    Profile.updateOne({ userId: userIdA }, { connectionsCount: countA }),
+    Profile.updateOne({ userId: userIdB }, { connectionsCount: countB }),
+  ]);
+}
