@@ -95,3 +95,67 @@ export const register = asyncHandler(async (req, res) => {
   });
 });
 
+export const login = asyncHandler(async (req, res) => {
+  const { email, password } = req.body;
+  const user = await User.findOne({ email: email.toLowerCase().trim() }).select('+passwordHash');
+  const valid = user ? await bcrypt.compare(password, user.passwordHash) : false;
+  if (!user || !valid) {
+    throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
+  }
+  if (user.status === 'suspended') {
+    throw new AppError(
+      `Account suspended${user.suspensionReason ? `: ${user.suspensionReason}` : '.'}`,
+      403,
+      'ACCOUNT_SUSPENDED'
+    );
+  }
+
+  user.lastSeen = new Date();
+  await user.save();
+
+  const { accessToken } = await issueSessionTokens(user, req, res);
+  const payload = await formatAuthUser(user);
+
+  res.json({ success: true, accessToken, ...payload });
+});
+
+export const refresh = asyncHandler(async (req, res) => {
+  const token = req.cookies?.[REFRESH_COOKIE_NAME];
+  if (!token || typeof token !== 'string') {
+    throw new AppError('Refresh token missing.', 401, 'NO_REFRESH_TOKEN');
+  }
+
+  let decoded;
+  try {
+    decoded = verifyRefreshToken(token);
+  } catch {
+    res.clearCookie(REFRESH_COOKIE_NAME, { path: '/api/auth' });
+    throw new AppError('Refresh token expired or invalid.', 401, 'INVALID_REFRESH_TOKEN');
+  }
+
+  const tokenHash = hashOpaqueToken(token);
+  // Atomic rotation: only ONE request can revoke an active session token
+  const rotatedSession = await Session.findOneAndUpdate(
+    { tokenHash, revokedAt: null, expiresAt: { $gt: new Date() } },
+    { $set: { revokedAt: new Date() } },
+    { new: true }
+  );
+
+  if (!rotatedSession) {
+    // Reuse detection: if a previously revoked token is replayed, revoke ALL sessions for this user
+    await Session.updateMany({ userId: decoded.sub, revokedAt: null }, { $set: { revokedAt: new Date() } });
+    res.clearCookie(REFRESH_COOKIE_NAME, { path: '/api/auth' });
+    throw new AppError('Session revoked. Please sign in again.', 401, 'SESSION_REVOKED');
+  }
+
+  const user = await User.findById(decoded.sub);
+  if (!user || user.status === 'suspended') {
+    res.clearCookie(REFRESH_COOKIE_NAME, { path: '/api/auth' });
+    throw new AppError('Account unavailable.', 401, 'UNAUTHORIZED');
+  }
+
+  const { accessToken } = await issueSessionTokens(user, req, res);
+  const payload = await formatAuthUser(user);
+  res.json({ success: true, accessToken, ...payload });
+});
+
