@@ -490,3 +490,85 @@ export const getMyProfileViews = asyncHandler(async (req, res) => {
   res.json({ success: true, total: views.length, isPremium, items });
 });
 
+export const getMyAnalytics = asyncHandler(async (req, res) => {
+  const userId = toObjectId(req.user._id);
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+
+  const [profile, postAgg, topPosts, viewTrend, postTrend] = await Promise.all([
+    Profile.findOne({ userId }).select('followersCount connectionsCount profileViewsCount profileStrength').lean(),
+    Post.aggregate([
+      { $match: { authorId: userId, isDeleted: false } },
+      {
+        $group: {
+          _id: null,
+          totalPosts: { $sum: 1 },
+          totalImpressions: { $sum: '$impressionsCount' },
+          totalReactions: { $sum: '$reactionsTotal' },
+          totalComments: { $sum: '$commentsCount' },
+          totalReposts: { $sum: '$repostsCount' },
+        },
+      },
+    ]),
+    Post.find({ authorId: userId, isDeleted: false })
+      .sort({ impressionsCount: -1, reactionsTotal: -1 })
+      .limit(5)
+      .select('content type title impressionsCount reactionsTotal commentsCount repostsCount createdAt')
+      .lean(),
+    ProfileView.aggregate([
+      { $match: { profileOwnerId: userId, viewedAt: { $gte: thirtyDaysAgo } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$viewedAt' } },
+          views: { $sum: 1 },
+        },
+      },
+      { $sort: { _id: 1 } },
+    ]),
+    Post.aggregate([
+      { $match: { authorId: userId, isDeleted: false, createdAt: { $gte: thirtyDaysAgo } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+          impressions: { $sum: '$impressionsCount' },
+          engagements: {
+            $sum: { $add: ['$reactionsTotal', '$commentsCount', '$repostsCount'] },
+          },
+        },
+      },
+      { $sort: { _id: 1 } },
+    ]),
+  ]);
+
+  const summary = postAgg[0] || {
+    totalPosts: 0,
+    totalImpressions: 0,
+    totalReactions: 0,
+    totalComments: 0,
+    totalReposts: 0,
+  };
+  const totalEngagements = summary.totalReactions + summary.totalComments + summary.totalReposts;
+  const engagementRate =
+    summary.totalImpressions > 0
+      ? Number(((totalEngagements / summary.totalImpressions) * 100).toFixed(2))
+      : 0;
+
+  res.json({
+    success: true,
+    overview: {
+      ...summary,
+      totalEngagements,
+      engagementRate,
+      followersCount: profile?.followersCount || 0,
+      connectionsCount: profile?.connectionsCount || 0,
+      profileViewsCount: profile?.profileViewsCount || 0,
+      profileStrength: profile?.profileStrength || 0,
+    },
+    topPosts,
+    viewTrend: viewTrend.map((d) => ({ date: d._id, views: d.views })),
+    postTrend: postTrend.map((d) => ({
+      date: d._id,
+      impressions: d.impressions,
+      engagements: d.engagements,
+    })),
+  });
+});
