@@ -84,3 +84,91 @@ export const getConnections = asyncHandler(async (req, res) => {
   res.json({ success: true, connections: profiles });
 });
 
+export const getPendingInvitations = asyncHandler(async (req, res) => {
+  const userId = req.user._id;
+  const [received, sent] = await Promise.all([
+    Connection.find({ recipient: userId, status: 'pending' }).sort({ createdAt: -1 }).lean(),
+    Connection.find({ requester: userId, status: 'pending' }).sort({ createdAt: -1 }).lean(),
+  ]);
+
+  const userIds = [
+    ...received.map((c) => c.requester),
+    ...sent.map((c) => c.recipient),
+  ];
+  const profiles = userIds.length
+    ? await Profile.find({ userId: { $in: userIds } })
+        .select('userId fullName slug avatarUrl headline location')
+        .lean()
+    : [];
+  const profileMap = new Map(profiles.map((p) => [String(p.userId), p]));
+
+  const enrich = async (list, key) =>
+    Promise.all(
+      list.map(async (c) => {
+        const mutuals = await getMutualConnections(userId, c[key]);
+        return {
+          ...c,
+          user: profileMap.get(String(c[key])) || null,
+          mutualCount: mutuals.count,
+        };
+      })
+    );
+
+  res.json({
+    success: true,
+    received: await enrich(received, 'requester'),
+    sent: await enrich(sent, 'recipient'),
+  });
+});
+
+export const sendConnectionRequest = asyncHandler(async (req, res) => {
+  const recipientId = req.params.userId;
+  if (!mongoose.Types.ObjectId.isValid(recipientId)) throw new AppError('Invalid user ID.', 400);
+  const note = asString(req.body.note).trim().slice(0, 300);
+  if (String(recipientId) === String(req.user._id)) {
+    throw new AppError('You cannot connect with yourself.', 400);
+  }
+  if (await isBlockedBetween(req.user._id, recipientId)) {
+    throw new AppError('Cannot send connection request to this user.', 403, 'FORBIDDEN');
+  }
+  const targetProfile = await Profile.findOne({ userId: recipientId }).select('fullName').lean();
+  if (!targetProfile) throw new AppError('User not found.', 404);
+
+  const existing = await Connection.findOne({
+    $or: [
+      { requester: req.user._id, recipient: recipientId },
+      { requester: recipientId, recipient: req.user._id },
+    ],
+  });
+  if (existing) {
+    if (existing.status === 'accepted') throw new AppError('Already connected.', 409);
+    if (existing.status === 'pending') throw new AppError('Connection request already pending.', 409);
+    existing.requester = req.user._id;
+    existing.recipient = recipientId;
+    existing.status = 'pending';
+    existing.note = note;
+    await existing.save();
+    return res.json({ success: true, connection: existing });
+  }
+
+  const connection = await Connection.create({
+    requester: req.user._id,
+    recipient: recipientId,
+    note,
+    status: 'pending',
+  });
+
+  const actorProf = await Profile.findOne({ userId: req.user._id }).select('fullName').lean();
+  await createNotification({
+    recipientId,
+    actorId: req.user._id,
+    type: 'connection_request',
+    entityType: 'connection',
+    entityId: connection._id,
+    message: `${actorProf?.fullName || 'Someone'} sent you a connection request${note ? `: "${note.slice(0, 60)}"` : ''}`,
+    link: '/network',
+  });
+
+  res.status(201).json({ success: true, connection });
+});
+
