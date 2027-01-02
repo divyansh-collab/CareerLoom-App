@@ -78,3 +78,153 @@ export const getMyProfile = asyncHandler(async (req, res) => {
   res.json({ success: true, profile });
 });
 
+export const getProfile = asyncHandler(async (req, res) => {
+  const profile = await findProfileBySlugOrId(req.params.slugOrId);
+  if (!profile) throw new AppError('Profile not found.', 404, 'PROFILE_NOT_FOUND');
+
+  const owner = await User.findById(profile.userId)
+    .select('email isVerified premiumTier settings blockedUsers lastSeen')
+    .lean();
+  if (!owner) throw new AppError('Account not found.', 404, 'USER_NOT_FOUND');
+
+  const viewerId = req.user?._id;
+  const isOwner = Boolean(viewerId && String(viewerId) === String(profile.userId));
+
+  if (viewerId && !isOwner) {
+    const blockedByOwner = owner.blockedUsers?.some((id) => String(id) === String(viewerId));
+    const blockedByViewer = req.user.blockedUsers?.some((id) => String(id) === String(profile.userId));
+    if (blockedByOwner || blockedByViewer) {
+      throw new AppError('This profile is unavailable.', 403, 'PROFILE_BLOCKED');
+    }
+  }
+
+  let connectionStatus = null;
+  let isFollowing = false;
+  let mutuals = { count: 0, profiles: [] };
+
+  if (viewerId && !isOwner) {
+    const [conn, followDoc, mutualData] = await Promise.all([
+      Connection.findOne({
+        $or: [
+          { requester: viewerId, recipient: profile.userId },
+          { requester: profile.userId, recipient: viewerId },
+        ],
+      }).lean(),
+      Follow.findOne({ follower: viewerId, targetType: 'user', targetId: profile.userId }).lean(),
+      getMutualConnections(viewerId, profile.userId),
+    ]);
+    if (conn) {
+      connectionStatus = {
+        connectionId: conn._id,
+        status: conn.status,
+        direction: String(conn.requester) === String(viewerId) ? 'sent' : 'received',
+        note: conn.note,
+      };
+    }
+    isFollowing = Boolean(followDoc);
+    mutuals = mutualData;
+  }
+
+  const isConnected = connectionStatus?.status === 'accepted';
+  const visibility = owner.settings?.privacy?.profileVisibility || 'public';
+  if (!isOwner && visibility === 'private') {
+    throw new AppError('This profile is private.', 403, 'PROFILE_PRIVATE');
+  }
+  if (!isOwner && visibility === 'connections' && !isConnected) {
+    return res.json({
+      success: true,
+      restricted: true,
+      profile: {
+        userId: profile.userId,
+        fullName: profile.fullName,
+        slug: profile.slug,
+        avatarUrl: profile.avatarUrl,
+        headline: profile.headline,
+        location: profile.location,
+        connectionsCount: profile.connectionsCount,
+      },
+      isOwner: false,
+      connectionStatus,
+      isFollowing,
+      mutuals,
+      myEndorsedSkills: [],
+      recommendations: [],
+    });
+  }
+
+  if (viewerId && !isOwner) {
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+    const recentView = await ProfileView.findOne({
+      profileOwnerId: profile.userId,
+      viewerId,
+      viewedAt: { $gt: oneHourAgo },
+    }).lean();
+    if (!recentView) {
+      const isAnon = Boolean(req.user.settings?.privacy?.allowAnonymousViews);
+      await ProfileView.create({
+        profileOwnerId: profile.userId,
+        viewerId: isAnon ? null : viewerId,
+        isAnonymous: isAnon,
+      });
+      await Profile.updateOne({ _id: profile._id }, { $inc: { profileViewsCount: 1 } });
+      if (!isAnon) {
+        const viewerProf = await Profile.findOne({ userId: viewerId }).select('fullName slug').lean();
+        await createNotification({
+          recipientId: profile.userId,
+          actorId: viewerId,
+          type: 'profile_view',
+          entityType: 'profile',
+          entityId: viewerId,
+          message: `${viewerProf?.fullName || 'Someone'} viewed your profile`,
+          link: viewerProf ? `/in/${viewerProf.slug}` : '/analytics',
+        });
+      }
+    }
+  }
+
+  const showEmail =
+    isOwner ||
+    owner.settings?.privacy?.showEmail === 'everyone' ||
+    (owner.settings?.privacy?.showEmail === 'connections' && isConnected);
+
+  const [recommendations, myEndorsements] = await Promise.all([
+    Recommendation.find({
+      recipientId: profile.userId,
+      ...(isOwner ? {} : { status: 'accepted' }),
+    })
+      .sort({ createdAt: -1 })
+      .lean(),
+    viewerId
+      ? Endorsement.find({ profileUserId: profile.userId, endorserId: viewerId }).select('skillName').lean()
+      : [],
+  ]);
+
+  const recAuthorIds = recommendations.map((r) => r.authorId);
+  const recProfiles = recAuthorIds.length
+    ? await Profile.find({ userId: { $in: recAuthorIds } })
+        .select('userId fullName slug avatarUrl headline')
+        .lean()
+    : [];
+  const recMap = new Map(recProfiles.map((p) => [String(p.userId), p]));
+
+  res.json({
+    success: true,
+    profile: {
+      ...profile.toObject(),
+      email: showEmail ? owner.email : null,
+      isVerified: owner.isVerified,
+      premiumTier: owner.premiumTier,
+      lastSeen: owner.lastSeen,
+    },
+    isOwner,
+    connectionStatus,
+    isFollowing,
+    mutuals,
+    myEndorsedSkills: myEndorsements.map((e) => e.skillName),
+    recommendations: recommendations.map((r) => ({
+      ...r,
+      author: recMap.get(String(r.authorId)) || null,
+    })),
+  });
+});
+
