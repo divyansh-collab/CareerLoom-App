@@ -117,3 +117,59 @@ export const reactionSchema = z.object({
   type: z.enum(['like', 'celebrate', 'support', 'love', 'insightful', 'funny']),
 });
 
+export const commentSchema = z.object({
+  content: z.string().trim().min(1, 'Comment cannot be empty').max(2000),
+  parentCommentId: objectIdStr.nullable().optional(),
+});
+
+export const recommendationSchema = z.object({
+  relationship: z.string().trim().min(2).max(120),
+  positionAtTime: z.string().trim().max(140).optional(),
+  text: z.string().trim().min(10, 'Write at least 10 characters').max(2000),
+});
+
+export const recommendationStatusSchema = z.object({
+  status: z.enum(['accepted', 'declined', 'hidden']),
+});
+
+export const invitationActionSchema = z.object({
+  action: z.enum(['accept', 'ignore']),
+});
+
+export const createJobSchema = z.object({
+  title: z.string().trim().min(2).max(140),
+  companyId: objectIdStr.nullable().optional(),
+  companyName: z.string().trim().min(1).max(120),
+  description: z.string().trim().min(20).max(8000),
+  requirements: z.array(z.string().trim().max(300)).max(30).optional(),
+  responsibilities: z.array(z.string().trim().max(300)).max(30).optional(),
+  location: z.string().trim().min(1).max(120),
+  workplaceType: z.enum(['remote', 'hybrid', 'onsite']).default('hybrid'),
+  jobType: z.enum(['full-time', 'part-time', 'contract', 'internship', 'freelance']).default('full-time'),
+  experienceLevel: z.enum(['entry', 'associate', 'mid-senior', 'director', 'executive']).default('mid-senior'),
+  salaryMin: z.coerce.number().min(0).max(1000000000).nullable().optional(),
+  salaryMax: z.coerce.number().min(0).max(1000000000).nullable().optional(),
+  salaryCurrency: z.string().trim().max(10).default('INR'),
+  skills: z.array(z.string().trim().max(60)).max(30).optional(),
+  easyApply: z.boolean().default(true),
+  externalUrl: safeUrl.optional(),
+  screeningQuestions: z
+    .array(z.object({ question: z.string().trim().min(1).max(300), required: z.boolean().optional() }))
+    .max(10)
+    .optional(),
+});
+
+export const updateJobSchema = createJobSchema.partial().extend({
+  status: z.enum(['open', 'paused', 'closed']).optional(),
+});
+
+export const jobAlertSchema = z.object({
+  label: z.string().trim().min(1).max(100),
+  query: z.string().trim().max(100).optional(),
+  location: z.string().trim().max(100).optional(),
+  workplaceType: z.enum(['', 'remote', 'hybrid', 'onsite']).optional(),
+  jobType: z.enum(['', 'full-time', 'part-time', 'contract', 'internship', 'freelance']).optional(),
+  experienceLevel: z.enum(['', 'entry', 'associate', 'mid-senior', 'director', 'executive']).optional(),
+  active: z.boolean().optional(),
+});
+
