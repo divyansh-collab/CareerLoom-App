@@ -420,3 +420,143 @@ export const votePoll = asyncHandler(async (req, res) => {
   });
 });
 
+export const toggleSavePost = asyncHandler(async (req, res) => {
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false }).lean();
+  if (!post || !(await canViewPost(post, req.user))) {
+    throw new AppError('Post not found.', 404);
+  }
+  const existing = await SavedItem.findOne({
+    userId: req.user._id,
+    itemType: 'post',
+    itemId: post._id,
+  });
+  let isSaved;
+  if (existing) {
+    await existing.deleteOne();
+    isSaved = false;
+  } else {
+    await SavedItem.create({ userId: req.user._id, itemType: 'post', itemId: post._id });
+    isSaved = true;
+  }
+  res.json({ success: true, isSaved });
+});
+
+export const getSavedPosts = asyncHandler(async (req, res) => {
+  const data = await getFeed({ viewerId: req.user._id, sort: 'recent', onlySaved: true, limit: 30 });
+  res.json({ success: true, ...data });
+});
+
+export const recordImpression = asyncHandler(async (req, res) => {
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false }).lean();
+  if (!post || !(await canViewPost(post, req.user))) {
+    return res.json({ success: true });
+  }
+  await Post.updateOne({ _id: post._id }, { $inc: { impressionsCount: 1 } });
+  res.json({ success: true });
+});
+
+export const getComments = asyncHandler(async (req, res) => {
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false }).lean();
+  if (!post || !(await canViewPost(post, req.user))) {
+    throw new AppError('Post not found or inaccessible.', 404);
+  }
+  const comments = await Comment.find({ postId: post._id, isDeleted: false })
+    .sort({ createdAt: 1 })
+    .lean();
+
+  const authorIds = [...new Set(comments.map((c) => String(c.authorId)))];
+  const commentIds = comments.map((c) => c._id);
+
+  const [profiles, myReactions] = await Promise.all([
+    Profile.find({ userId: { $in: authorIds } })
+      .select('userId fullName slug avatarUrl headline')
+      .lean(),
+    req.user
+      ? Reaction.find({ targetType: 'comment', targetId: { $in: commentIds }, userId: req.user._id })
+          .select('targetId type')
+          .lean()
+      : [],
+  ]);
+
+  const profileMap = new Map(profiles.map((p) => [String(p.userId), p]));
+  const reactMap = new Map(myReactions.map((r) => [String(r.targetId), r.type]));
+
+  const formatted = comments.map((c) => ({
+    ...c,
+    author: profileMap.get(String(c.authorId)) || null,
+    myReaction: reactMap.get(String(c._id)) || null,
+    replies: [],
+  }));
+
+  const byId = new Map(formatted.map((c) => [String(c._id), c]));
+  const topLevel = [];
+  for (const c of formatted) {
+    if (c.parentCommentId && byId.has(String(c.parentCommentId))) {
+      byId.get(String(c.parentCommentId)).replies.push(c);
+    } else {
+      topLevel.push(c);
+    }
+  }
+
+  res.json({ success: true, comments: topLevel });
+});
+
+export const addComment = asyncHandler(async (req, res) => {
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false });
+  if (!post || !(await canViewPost(post, req.user))) {
+    throw new AppError('Post not found or inaccessible.', 404);
+  }
+  if (post.commentsDisabled) throw new AppError('Comments are disabled for this post.', 403);
+
+  const { content, parentCommentId = null } = req.body;
+  const mentions = await resolveMentions(content);
+
+  const comment = await Comment.create({
+    postId: post._id,
+    authorId: req.user._id,
+    parentCommentId: parentCommentId || null,
+    content: content.trim(),
+    mentions,
+  });
+
+  await Post.updateOne({ _id: post._id }, { $inc: { commentsCount: 1 } });
+  const updatedPost = await Post.findById(post._id).select('commentsCount').lean();
+
+  const actorProf = await Profile.findOne({ userId: req.user._id })
+    .select('userId fullName slug avatarUrl headline')
+    .lean();
+
+  if (parentCommentId) {
+    const parent = await Comment.findByIdAndUpdate(parentCommentId, { $inc: { repliesCount: 1 } });
+    if (parent) {
+      await createNotification({
+        recipientId: parent.authorId,
+        actorId: req.user._id,
+        type: 'reply',
+        category: 'my_posts',
+        entityType: 'post',
+        entityId: post._id,
+        message: `${actorProf?.fullName || 'Someone'} replied to your comment`,
+        link: `/posts/${post._id}`,
+      });
+    }
+  } else {
+    await createNotification({
+      recipientId: post.authorId,
+      actorId: req.user._id,
+      type: 'comment',
+      category: 'my_posts',
+      entityType: 'post',
+      entityId: post._id,
+      message: `${actorProf?.fullName || 'Someone'} commented on your post`,
+      link: `/posts/${post._id}`,
+    });
+  }
+
+  res.status(201).json({
+    success: true,
+    comment: { ...comment.toObject(), author: actorProf, myReaction: null, replies: [] },
+    commentsCount: updatedPost?.commentsCount || 1,
+  });
+});
+
