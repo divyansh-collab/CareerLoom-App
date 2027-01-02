@@ -294,3 +294,89 @@ export const createPost = asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, post: enriched });
 });
 
+export const updatePost = asyncHandler(async (req, res) => {
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false });
+  if (!post) throw new AppError('Post not found.', 404);
+  if (String(post.authorId) !== String(req.user._id) && req.user.role !== 'admin') {
+    throw new AppError('You can only edit your own posts.', 403);
+  }
+  if (typeof req.body.content === 'string') post.content = req.body.content.trim().slice(0, 8000);
+  if (typeof req.body.title === 'string') post.title = req.body.title.trim().slice(0, 200);
+  if (req.body.visibility === 'anyone' || req.body.visibility === 'connections') {
+    post.visibility = req.body.visibility;
+  }
+  if (typeof req.body.commentsDisabled === 'boolean') post.commentsDisabled = req.body.commentsDisabled;
+  post.hashtags = extractHashtags(`${post.title} ${post.content}`);
+  post.isEdited = true;
+  post.editedAt = new Date();
+  await post.save();
+  const [enriched] = await enrichPosts([post.toObject()], req.user._id);
+  res.json({ success: true, post: enriched });
+});
+
+export const deletePost = asyncHandler(async (req, res) => {
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false });
+  if (!post) throw new AppError('Post not found.', 404);
+  if (String(post.authorId) !== String(req.user._id) && req.user.role !== 'admin') {
+    throw new AppError('You can only delete your own posts.', 403);
+  }
+  await Post.updateOne({ _id: post._id, isDeleted: false }, { $set: { isDeleted: true } });
+  res.json({ success: true, message: 'Post deleted.' });
+});
+
+export const reactToPost = asyncHandler(async (req, res) => {
+  const { type } = req.body;
+  if (!REACTION_TYPES.includes(type)) throw new AppError('Invalid reaction type.', 400);
+
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false });
+  if (!post) throw new AppError('Post not found.', 404);
+  if (!(await canViewPost(post, req.user))) {
+    throw new AppError('Cannot react to this post.', 403, 'FORBIDDEN');
+  }
+
+  const existing = await Reaction.findOne({
+    targetType: 'post',
+    targetId: post._id,
+    userId: req.user._id,
+  });
+
+  let myReaction = null;
+  if (!existing) {
+    await Reaction.create({ targetType: 'post', targetId: post._id, userId: req.user._id, type });
+    post.reactionsSummary[type] = (post.reactionsSummary[type] || 0) + 1;
+    post.reactionsTotal = (post.reactionsTotal || 0) + 1;
+    myReaction = type;
+
+    const actorProf = await Profile.findOne({ userId: req.user._id }).select('fullName').lean();
+    await createNotification({
+      recipientId: post.authorId,
+      actorId: req.user._id,
+      type: 'reaction',
+      category: 'my_posts',
+      entityType: 'post',
+      entityId: post._id,
+      message: `${actorProf?.fullName || 'Someone'} reacted (${type}) to your post`,
+      link: `/posts/${post._id}`,
+    });
+  } else if (existing.type === type) {
+    await existing.deleteOne();
+    post.reactionsSummary[type] = Math.max(0, (post.reactionsSummary[type] || 0) - 1);
+    post.reactionsTotal = Math.max(0, (post.reactionsTotal || 0) - 1);
+  } else {
+    const prevType = existing.type;
+    existing.type = type;
+    await existing.save();
+    post.reactionsSummary[prevType] = Math.max(0, (post.reactionsSummary[prevType] || 0) - 1);
+    post.reactionsSummary[type] = (post.reactionsSummary[type] || 0) + 1;
+    myReaction = type;
+  }
+
+  await post.save();
+  res.json({
+    success: true,
+    myReaction,
+    reactionsSummary: post.reactionsSummary,
+    reactionsTotal: post.reactionsTotal,
+  });
+});
+
