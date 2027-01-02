@@ -148,3 +148,76 @@ export async function enrichPosts(posts, viewerId = null) {
  *       + engagementBoost (reactions*1.5 + comments*3 + reposts*2.5)
  *       + recencyDecay (freshness within 14 days via exponential-like formula)
  */
+export async function getFeed({
+  viewerId,
+  sort = 'top',
+  cursor = null,
+  limit = 10,
+  hashtag = null,
+  authorId = null,
+  companyId = null,
+  groupId = null,
+  newsletterId = null,
+  onlySaved = false,
+}) {
+  const safeLimit = Math.min(30, Math.max(1, Number(limit) || 10));
+  const rel = await getRelationshipFilters(viewerId);
+  const excludedAuthorIds = [...rel.blockedIds, ...rel.mutedIds].map(toObjectId).filter(Boolean);
+
+  const match = { isDeleted: false };
+
+  if (onlySaved && viewerId) {
+    const saved = await SavedItem.find({ userId: viewerId, itemType: 'post' })
+      .sort({ createdAt: -1 })
+      .select('itemId')
+      .lean();
+    match._id = { $in: saved.map((s) => s.itemId) };
+  }
+
+  if (hashtag) match.hashtags = String(hashtag).toLowerCase().replace(/^#/, '');
+  if (authorId) match.authorId = toObjectId(authorId);
+  if (companyId) match.companyId = toObjectId(companyId);
+  if (groupId) match.groupId = toObjectId(groupId);
+  if (newsletterId) match.newsletterId = toObjectId(newsletterId);
+
+  // Exclude blocked/muted on general feed (allow viewing explicit authorId if not blocked)
+  if (!authorId && !onlySaved && excludedAuthorIds.length) {
+    match.authorId = { $nin: excludedAuthorIds };
+  } else if (authorId && rel.blockedIds.has(String(authorId))) {
+    return { items: [], nextCursor: null, hasMore: false };
+  }
+
+  // Visibility filter: public OR own OR connected author
+  const visibleConnectionIds = [...rel.connectionIds].map(toObjectId).filter(Boolean);
+  if (viewerId) {
+    const viewerOid = toObjectId(viewerId);
+    match.$or = [
+      { visibility: 'anyone' },
+      { authorId: viewerOid },
+      ...(visibleConnectionIds.length ? [{ visibility: 'connections', authorId: { $in: visibleConnectionIds } }] : []),
+    ];
+  } else {
+    match.visibility = 'anyone';
+  }
+
+  // Hide private-group posts from home feed unless browsing that group directly
+  if (!groupId && !authorId && !companyId && !newsletterId && !onlySaved) {
+    match.groupId = null;
+  }
+
+  const decoded = decodeCursor(cursor);
+
+  if (sort === 'recent') {
+    if (decoded?.createdAt && decoded?.id) {
+      const cDate = new Date(decoded.createdAt);
+      const cId = toObjectId(decoded.id);
+      match.$and = [
+        ...(match.$and || []),
+        {
+          $or: [
+            { createdAt: { $lt: cDate } },
+            { createdAt: cDate, _id: { $lt: cId } },
+          ],
+        },
+      ];
+    }
