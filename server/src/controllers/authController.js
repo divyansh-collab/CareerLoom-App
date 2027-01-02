@@ -216,3 +216,73 @@ export const forgotPassword = asyncHandler(async (req, res) => {
   });
 });
 
+export const resetPassword = asyncHandler(async (req, res) => {
+  const { token, newPassword } = req.body;
+  const user = await User.findOne({
+    resetTokenHash: hashOpaqueToken(token),
+    resetTokenExpiresAt: { $gt: new Date() },
+  }).select('+resetTokenHash +resetTokenExpiresAt');
+
+  if (!user) {
+    throw new AppError('Reset link is invalid or expired.', 400, 'INVALID_TOKEN');
+  }
+
+  user.passwordHash = await bcrypt.hash(newPassword, 12);
+  user.resetTokenHash = undefined;
+  user.resetTokenExpiresAt = undefined;
+  await user.save();
+
+  await Session.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+
+  res.json({ success: true, message: 'Password updated. Please sign in.' });
+});
+
+export const changePassword = asyncHandler(async (req, res) => {
+  const { currentPassword, newPassword } = req.body;
+  const user = await User.findById(req.user._id).select('+passwordHash');
+  if (!(await bcrypt.compare(currentPassword, user.passwordHash))) {
+    throw new AppError('Current password is incorrect.', 400, 'INVALID_PASSWORD');
+  }
+  user.passwordHash = await bcrypt.hash(newPassword, 12);
+  await user.save();
+
+  // Revoke all existing sessions and issue a fresh cookie for this device
+  await Session.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+  const { accessToken } = await issueSessionTokens(user, req, res);
+
+  res.json({ success: true, accessToken, message: 'Password changed. Other devices have been signed out.' });
+});
+
+export const updateSettings = asyncHandler(async (req, res) => {
+  const { privacy, notifications, theme } = req.body;
+  const user = await User.findById(req.user._id);
+  if (privacy) user.settings.privacy = { ...user.settings.privacy.toObject(), ...privacy };
+  if (notifications) user.settings.notifications = { ...user.settings.notifications.toObject(), ...notifications };
+  if (theme) user.settings.theme = theme;
+  await user.save();
+  const payload = await formatAuthUser(user);
+  res.json({ success: true, ...payload });
+});
+
+export const toggleBlockUser = asyncHandler(async (req, res) => {
+  const targetId = req.params.userId;
+  if (!mongoose.Types.ObjectId.isValid(targetId)) {
+    throw new AppError('Invalid user identifier.', 400, 'INVALID_ID');
+  }
+  if (String(targetId) === String(req.user._id)) {
+    throw new AppError('You cannot block yourself.', 400, 'INVALID_ACTION');
+  }
+  const targetExists = await User.exists({ _id: targetId });
+  if (!targetExists) throw new AppError('User not found.', 404);
+
+  const user = await User.findById(req.user._id);
+  const exists = user.blockedUsers.some((id) => String(id) === String(targetId));
+  if (exists) {
+    user.blockedUsers = user.blockedUsers.filter((id) => String(id) !== String(targetId));
+  } else {
+    user.blockedUsers.push(targetId);
+  }
+  await user.save();
+  res.json({ success: true, blocked: !exists, blockedUsers: user.blockedUsers });
+});
+
