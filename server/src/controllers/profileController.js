@@ -228,3 +228,62 @@ export const getProfile = asyncHandler(async (req, res) => {
   });
 });
 
+export const updateProfile = asyncHandler(async (req, res) => {
+  const profile = await Profile.findOne({ userId: req.user._id });
+  if (!profile) throw new AppError('Profile not found.', 404);
+
+  const fields = pickFields(req.body, [
+    'firstName',
+    'lastName',
+    'pronouns',
+    'headline',
+    'about',
+    'location',
+    'industry',
+    'website',
+    'phone',
+    'birthday',
+    'openToWork',
+    'openToHire',
+    'creatorMode',
+    'creatorTopics',
+  ]);
+  for (const [key, value] of Object.entries(fields)) {
+    profile[key] = value;
+  }
+  await profile.save();
+  res.json({ success: true, profile });
+});
+
+export const uploadProfileMedia = asyncHandler(async (req, res) => {
+  const kind = req.params.kind;
+  if (!['avatar', 'banner'].includes(kind)) {
+    throw new AppError('Invalid media slot.', 400);
+  }
+  if (!req.file) throw new AppError('No file uploaded.', 400);
+  const saved = await saveUploadedFile(req.file);
+  const profile = await Profile.findOne({ userId: req.user._id });
+  if (kind === 'avatar') profile.avatarUrl = saved.url;
+  else profile.bannerUrl = saved.url;
+  await profile.save();
+  res.json({ success: true, url: saved.url, profile });
+});
+
+export const addSectionItem = asyncHandler(async (req, res) => {
+  const { section } = req.params;
+  const clean = sanitizeSectionInput(section, req.body);
+
+  const profile = await Profile.findOne({ userId: req.user._id });
+  if (section === 'skills') {
+    const skillName = String(clean.name || '').trim();
+    if (!skillName || skillName.length > 60) throw new AppError('Valid skill name is required.', 400);
+    const exists = profile.skills.some((s) => s.name.toLowerCase() === skillName.toLowerCase());
+    if (exists) throw new AppError('Skill already added.', 409);
+    profile.skills.push({ name: skillName, endorsementsCount: 0 });
+  } else {
+    profile[section].unshift(clean);
+  }
+  await profile.save();
+  res.status(201).json({ success: true, profile });
+});
+
