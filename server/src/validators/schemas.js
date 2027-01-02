@@ -173,3 +173,64 @@ export const jobAlertSchema = z.object({
   active: z.boolean().optional(),
 });
 
+export const createCompanySchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  tagline: z.string().trim().max(220).optional(),
+  overview: z.string().trim().max(4000).optional(),
+  industry: z.string().trim().max(100).optional(),
+  size: z.enum(['1-10', '11-50', '51-200', '201-500', '501-1000', '1001-5000', '5001+']).optional(),
+  website: safeUrl.optional(),
+  headquarters: z.string().trim().max(150).optional(),
+  foundedYear: z.coerce.number().min(1800).max(2100).nullable().optional(),
+  specialties: z.array(z.string().trim().max(60)).max(20).optional(),
+});
+
+export const updateCompanySchema = createCompanySchema.partial().extend({
+  logoUrl: safeUploadOrHttpUrl.optional(),
+  bannerUrl: safeUploadOrHttpUrl.optional(),
+});
+
+export const createGroupSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(3000).optional(),
+  category: z.string().trim().max(80).optional(),
+  privacy: z.enum(['public', 'private']).default('public'),
+  rules: z.array(z.string().trim().max(300)).max(15).optional(),
+});
+
+export const createEventSchema = z.object({
+  title: z.string().trim().min(2).max(140),
+  description: z.string().trim().max(4000).optional(),
+  hostCompanyId: objectIdStr.nullable().optional(),
+  type: z.enum(['online', 'in-person']).default('online'),
+  locationOrLink: z.string().trim().max(500).optional(),
+  startAt: z.string().min(4).max(40),
+  endAt: z.string().max(40).nullable().optional(),
+  category: z.string().trim().max(80).optional(),
+});
+
+export const createNewsletterSchema = z.object({
+  title: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(1500).optional(),
+  cadence: z.enum(['Daily', 'Weekly', 'Biweekly', 'Monthly']).default('Weekly'),
+  companyId: objectIdStr.nullable().optional(),
+});
+
+export const reportSchema = z.object({
+  targetType: z.enum(['post', 'comment', 'user', 'job', 'company', 'group']),
+  targetId: objectIdStr,
+  reason: z.enum(['spam', 'harassment', 'misinformation', 'hate_speech', 'inappropriate', 'scam', 'other']),
+  details: z.string().trim().max(1000).optional(),
+});
+
+export const resolveReportSchema = z.object({
+  status: z.enum(['reviewed', 'dismissed', 'action_taken']),
+  resolutionNote: z.string().trim().max(1000).optional(),
+  removeTarget: z.boolean().optional(),
+});
+
+export const moderateUserSchema = z.object({
+  status: z.enum(['active', 'warned', 'suspended']).optional(),
+  role: z.enum(['user', 'admin']).optional(),
+  suspensionReason: z.string().trim().max(500).optional(),
+});
