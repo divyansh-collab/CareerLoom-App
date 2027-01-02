@@ -99,3 +99,47 @@ export const listAdminUsers = asyncHandler(async (req, res) => {
   });
 });
 
+export const updateUserModeration = asyncHandler(async (req, res) => {
+  const { status, role, suspensionReason } = req.body;
+  const user = await User.findById(req.params.userId);
+  if (!user) throw new AppError('User not found.', 404);
+
+  // Prevent accidental self-lockout
+  if (String(user._id) === String(req.user._id) && (status === 'suspended' || role === 'user')) {
+    throw new AppError('You cannot suspend or demote your own admin account.', 400, 'SELF_LOCKOUT_PREVENTED');
+  }
+
+  if (status) user.status = status;
+  if (role) user.role = role;
+  if (suspensionReason !== undefined) user.suspensionReason = suspensionReason;
+  await user.save();
+
+  // Immediately revoke sessions & terminate WebSockets on suspension
+  if (status === 'suspended') {
+    await Session.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+    disconnectUserSockets(user._id);
+  }
+
+  await AuditLog.create({
+    actorId: req.user._id,
+    action: 'user_moderation_updated',
+    targetType: 'user',
+    targetId: user._id,
+    meta: { status, role, suspensionReason },
+  });
+
+  res.json({ success: true, user });
+});
+
+export const listAuditLogs = asyncHandler(async (req, res) => {
+  const logs = await AuditLog.find().sort({ createdAt: -1 }).limit(100).lean();
+  const actorIds = [...new Set(logs.map((l) => String(l.actorId)))];
+  const profiles = actorIds.length
+    ? await Profile.find({ userId: { $in: actorIds } }).select('userId fullName slug').lean()
+    : [];
+  const pMap = new Map(profiles.map((p) => [String(p.userId), p]));
+  res.json({
+    success: true,
+    logs: logs.map((l) => ({ ...l, actor: pMap.get(String(l.actorId)) || null })),
+  });
+});
