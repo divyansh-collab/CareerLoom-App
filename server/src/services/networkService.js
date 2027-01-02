@@ -54,3 +54,54 @@ export async function getMutualConnections(userA, userB) {
  * Combines 2nd-degree graph traversal (mutual connections), shared skills,
  * shared industry, and shared education/companies to rank suggestions.
  */
+export async function getSuggestions(viewerId, limit = 10) {
+  const viewerOid = toObjectId(viewerId);
+  const [viewerProfile, viewerUser, existingConns, following] = await Promise.all([
+    Profile.findOne({ userId: viewerOid }).lean(),
+    User.findById(viewerOid).select('blockedUsers').lean(),
+    Connection.find({ $or: [{ requester: viewerOid }, { recipient: viewerOid }] })
+      .select('requester recipient status')
+      .lean(),
+    Follow.find({ follower: viewerOid, targetType: 'user' }).select('targetId').lean(),
+  ]);
+
+  const myConnIds = new Set();
+  const excludedIds = new Set([String(viewerOid), ...(viewerUser?.blockedUsers || []).map(String)]);
+  for (const c of existingConns) {
+    const other = String(c.requester) === String(viewerOid) ? String(c.recipient) : String(c.requester);
+    if (c.status === 'accepted') myConnIds.add(other);
+    excludedIds.add(other);
+  }
+  const followSet = new Set(following.map((f) => String(f.targetId)));
+
+  // Find 2nd-degree connections (connections of my connections)
+  const mutualCountMap = new Map();
+  if (myConnIds.size > 0) {
+    const firstDegreeOids = [...myConnIds].map(toObjectId);
+    const secondDegreeConns = await Connection.find({
+      status: 'accepted',
+      $or: [{ requester: { $in: firstDegreeOids } }, { recipient: { $in: firstDegreeOids } }],
+    })
+      .select('requester recipient')
+      .lean();
+    for (const c of secondDegreeConns) {
+      const a = String(c.requester);
+      const b = String(c.recipient);
+      if (myConnIds.has(a) && !excludedIds.has(b)) {
+        mutualCountMap.set(b, (mutualCountMap.get(b) || 0) + 1);
+      }
+      if (myConnIds.has(b) && !excludedIds.has(a)) {
+        mutualCountMap.set(a, (mutualCountMap.get(a) || 0) + 1);
+      }
+    }
+  }
+
+  const excludedOids = [...excludedIds].map(toObjectId).filter(Boolean);
+  const candidates = await Profile.find({ userId: { $nin: excludedOids } })
+    .select('userId fullName slug avatarUrl bannerUrl headline industry location skills experience education openToHire openToWork followersCount')
+    .limit(60)
+    .lean();
+
+  const mySkills = new Set((viewerProfile?.skills || []).map((s) => s.name.toLowerCase()));
+  const myCompanies = new Set((viewerProfile?.experience || []).map((e) => e.company.toLowerCase()));
+  const mySchools = new Set((viewerProfile?.education || []).map((e) => e.school.toLowerCase()));
