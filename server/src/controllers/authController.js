@@ -286,3 +286,85 @@ export const toggleBlockUser = asyncHandler(async (req, res) => {
   res.json({ success: true, blocked: !exists, blockedUsers: user.blockedUsers });
 });
 
+export const toggleMuteUser = asyncHandler(async (req, res) => {
+  const targetId = req.params.userId;
+  if (!mongoose.Types.ObjectId.isValid(targetId)) {
+    throw new AppError('Invalid user identifier.', 400, 'INVALID_ID');
+  }
+  if (String(targetId) === String(req.user._id)) {
+    throw new AppError('You cannot mute yourself.', 400, 'INVALID_ACTION');
+  }
+  const targetExists = await User.exists({ _id: targetId });
+  if (!targetExists) throw new AppError('User not found.', 404);
+
+  const user = await User.findById(req.user._id);
+  const exists = user.mutedUsers.some((id) => String(id) === String(targetId));
+  if (exists) {
+    user.mutedUsers = user.mutedUsers.filter((id) => String(id) !== String(targetId));
+  } else {
+    user.mutedUsers.push(targetId);
+  }
+  await user.save();
+  res.json({ success: true, muted: !exists, mutedUsers: user.mutedUsers });
+});
+
+export const getBlockedAndMuted = asyncHandler(async (req, res) => {
+  const [blockedProfiles, mutedProfiles] = await Promise.all([
+    Profile.find({ userId: { $in: req.user.blockedUsers || [] } })
+      .select('userId fullName slug avatarUrl headline')
+      .lean(),
+    Profile.find({ userId: { $in: req.user.mutedUsers || [] } })
+      .select('userId fullName slug avatarUrl headline')
+      .lean(),
+  ]);
+  res.json({ success: true, blocked: blockedProfiles, muted: mutedProfiles });
+});
+
+export const listSessions = asyncHandler(async (req, res) => {
+  const sessions = await Session.find({
+    userId: req.user._id,
+    revokedAt: null,
+    expiresAt: { $gt: new Date() },
+  })
+    .sort({ createdAt: -1 })
+    .select('userAgent ip createdAt expiresAt')
+    .lean();
+  res.json({ success: true, sessions });
+});
+
+export const revokeSession = asyncHandler(async (req, res) => {
+  const { sessionId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(sessionId)) {
+    throw new AppError('Invalid session identifier.', 400, 'INVALID_ID');
+  }
+  await Session.updateOne(
+    { _id: sessionId, userId: req.user._id },
+    { $set: { revokedAt: new Date() } }
+  );
+  res.json({ success: true, message: 'Session revoked.' });
+});
+
+export const upgradePremium = asyncHandler(async (req, res) => {
+  // Block unpaid self-upgrades in production unless explicitly enabled for demos
+  if (!env.ALLOW_DEMO_PREMIUM) {
+    throw new AppError(
+      'Plan upgrades require verified billing in production.',
+      403,
+      'BILLING_REQUIRED'
+    );
+  }
+  const { tier } = req.body;
+  const user = await User.findById(req.user._id);
+  user.premiumTier = tier;
+  user.inMailCredits = tier === 'recruiter' ? 50 : tier === 'pro' ? 15 : 3;
+  await user.save();
+  await AuditLog.create({
+    actorId: user._id,
+    action: 'premium_tier_changed',
+    targetType: 'user',
+    targetId: user._id,
+    meta: { tier },
+  });
+  const payload = await formatAuthUser(user);
+  res.json({ success: true, ...payload, message: `Switched to CareerLoom ${tier.toUpperCase()} (demo mode).` });
+});
