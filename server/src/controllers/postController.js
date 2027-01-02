@@ -560,3 +560,81 @@ export const addComment = asyncHandler(async (req, res) => {
   });
 });
 
+export const updateComment = asyncHandler(async (req, res) => {
+  const comment = await Comment.findOne({ _id: req.params.commentId, isDeleted: false });
+  if (!comment) throw new AppError('Comment not found.', 404);
+  if (String(comment.authorId) !== String(req.user._id) && req.user.role !== 'admin') {
+    throw new AppError('Not allowed to edit this comment.', 403);
+  }
+  const content = asString(req.body.content).trim().slice(0, 2000);
+  if (!content) throw new AppError('Comment cannot be empty.', 400);
+  comment.content = content;
+  comment.isEdited = true;
+  await comment.save();
+  res.json({ success: true, comment });
+});
+
+export const deleteComment = asyncHandler(async (req, res) => {
+  const existing = await Comment.findOne({ _id: req.params.commentId, isDeleted: false }).lean();
+  if (!existing) throw new AppError('Comment not found.', 404);
+  if (String(existing.authorId) !== String(req.user._id) && req.user.role !== 'admin') {
+    throw new AppError('Not allowed to delete this comment.', 403);
+  }
+  // Atomic soft delete prevents double-decrementing commentsCount on concurrent deletes
+  const deleted = await Comment.findOneAndUpdate(
+    { _id: existing._id, isDeleted: false },
+    { $set: { isDeleted: true } }
+  );
+  if (deleted) {
+    await Post.updateOne({ _id: existing.postId, commentsCount: { $gt: 0 } }, { $inc: { commentsCount: -1 } });
+  }
+  res.json({ success: true, message: 'Comment deleted.' });
+});
+
+export const reactToComment = asyncHandler(async (req, res) => {
+  const type = REACTION_TYPES.includes(req.body.type) ? req.body.type : 'like';
+  const comment = await Comment.findOne({ _id: req.params.commentId, isDeleted: false });
+  if (!comment) throw new AppError('Comment not found.', 404);
+  const post = await Post.findOne({ _id: comment.postId, isDeleted: false }).lean();
+  if (!post || !(await canViewPost(post, req.user))) {
+    throw new AppError('Cannot react to this comment.', 403, 'FORBIDDEN');
+  }
+
+  const existing = await Reaction.findOne({
+    targetType: 'comment',
+    targetId: comment._id,
+    userId: req.user._id,
+  });
+  let myReaction = null;
+  if (!existing) {
+    await Reaction.create({ targetType: 'comment', targetId: comment._id, userId: req.user._id, type });
+    comment.reactionsSummary[type] = (comment.reactionsSummary[type] || 0) + 1;
+    comment.reactionsTotal = (comment.reactionsTotal || 0) + 1;
+    myReaction = type;
+  } else if (existing.type === type) {
+    await existing.deleteOne();
+    comment.reactionsSummary[type] = Math.max(0, (comment.reactionsSummary[type] || 0) - 1);
+    comment.reactionsTotal = Math.max(0, (comment.reactionsTotal || 0) - 1);
+  } else {
+    comment.reactionsSummary[existing.type] = Math.max(0, (comment.reactionsSummary[existing.type] || 0) - 1);
+    comment.reactionsSummary[type] = (comment.reactionsSummary[type] || 0) + 1;
+    existing.type = type;
+    await existing.save();
+    myReaction = type;
+  }
+  await comment.save();
+  res.json({ success: true, myReaction, reactionsTotal: comment.reactionsTotal, reactionsSummary: comment.reactionsSummary });
+});
+
+export const getTrendingHashtags = asyncHandler(async (req, res) => {
+  const tags = await Hashtag.find().sort({ postsCount: -1, lastUsedAt: -1 }).limit(10).lean();
+  const { Follow } = await import('../models/index.js');
+  const followed = req.user
+    ? await Follow.find({ follower: req.user._id, targetType: 'hashtag' }).select('targetTag').lean()
+    : [];
+  const followSet = new Set(followed.map((f) => f.targetTag));
+  res.json({
+    success: true,
+    hashtags: tags.map((t) => ({ ...t, isFollowing: followSet.has(t.tag) })),
+  });
+});
