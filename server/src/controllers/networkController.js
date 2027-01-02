@@ -172,3 +172,53 @@ export const sendConnectionRequest = asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, connection });
 });
 
+export const respondToRequest = asyncHandler(async (req, res) => {
+  const { action } = req.body;
+  const conn = await Connection.findOne({
+    _id: req.params.connectionId,
+    recipient: req.user._id,
+    status: 'pending',
+  });
+  if (!conn) throw new AppError('Invitation not found.', 404);
+
+  if (action === 'accept') {
+    conn.status = 'accepted';
+    conn.acceptedAt = new Date();
+    await conn.save();
+    await syncConnectionCounts(conn.requester, conn.recipient);
+
+    await Promise.all([
+      Follow.updateOne(
+        { follower: conn.requester, targetType: 'user', targetId: conn.recipient, targetTag: null },
+        { $setOnInsert: { follower: conn.requester, targetType: 'user', targetId: conn.recipient, targetTag: null } },
+        { upsert: true }
+      ),
+      Follow.updateOne(
+        { follower: conn.recipient, targetType: 'user', targetId: conn.requester, targetTag: null },
+        { $setOnInsert: { follower: conn.recipient, targetType: 'user', targetId: conn.requester, targetTag: null } },
+        { upsert: true }
+      ),
+    ]);
+    await Promise.all([
+      Profile.updateOne({ userId: conn.requester }, { followersCount: await Follow.countDocuments({ targetType: 'user', targetId: conn.requester }) }),
+      Profile.updateOne({ userId: conn.recipient }, { followersCount: await Follow.countDocuments({ targetType: 'user', targetId: conn.recipient }) }),
+    ]);
+
+    const actorProf = await Profile.findOne({ userId: req.user._id }).select('fullName slug').lean();
+    await createNotification({
+      recipientId: conn.requester,
+      actorId: req.user._id,
+      type: 'connection_accepted',
+      entityType: 'profile',
+      entityId: req.user._id,
+      message: `${actorProf?.fullName || 'Someone'} accepted your connection request`,
+      link: actorProf ? `/in/${actorProf.slug}` : '/network',
+    });
+  } else {
+    conn.status = 'ignored';
+    await conn.save();
+  }
+
+  res.json({ success: true, connection: conn });
+});
+
