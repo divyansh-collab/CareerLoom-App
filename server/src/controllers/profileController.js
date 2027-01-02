@@ -287,3 +287,81 @@ export const addSectionItem = asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, profile });
 });
 
+export const updateSectionItem = asyncHandler(async (req, res) => {
+  const { section, itemId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(itemId)) throw new AppError('Invalid item ID.', 400);
+  const clean = sanitizeSectionInput(section, req.body);
+
+  const profile = await Profile.findOne({ userId: req.user._id });
+  const item = profile[section].id(itemId);
+  if (!item) throw new AppError('Section item not found.', 404);
+  if (section === 'skills') delete clean.endorsementsCount;
+  Object.assign(item, clean);
+  await profile.save();
+  res.json({ success: true, profile });
+});
+
+export const deleteSectionItem = asyncHandler(async (req, res) => {
+  const { section, itemId } = req.params;
+  if (!SECTION_ALLOWED_FIELDS[section]) throw new AppError('Invalid profile section.', 400);
+
+  const profile = await Profile.findOne({ userId: req.user._id });
+  profile[section] = profile[section].filter((item) => String(item._id) !== String(itemId));
+  await profile.save();
+  res.json({ success: true, profile });
+});
+
+export const toggleEndorsement = asyncHandler(async (req, res) => {
+  const targetUserId = req.params.userId;
+  if (!mongoose.Types.ObjectId.isValid(targetUserId)) throw new AppError('Invalid user ID.', 400);
+  const skillName = String(req.body.skillName || '').trim().slice(0, 60);
+  if (!skillName) throw new AppError('Skill name is required.', 400);
+  if (String(targetUserId) === String(req.user._id)) {
+    throw new AppError('You cannot endorse your own skill.', 400);
+  }
+  if (await checkBlocked(req.user._id, targetUserId)) {
+    throw new AppError('Cannot interact with this profile.', 403, 'PROFILE_BLOCKED');
+  }
+
+  const profile = await Profile.findOne({ userId: targetUserId });
+  if (!profile) throw new AppError('Profile not found.', 404);
+  const skill = profile.skills.find((s) => s.name.toLowerCase() === skillName.toLowerCase());
+  if (!skill) throw new AppError('Skill not found on profile.', 404);
+
+  const normalized = skill.name.toLowerCase();
+  const existing = await Endorsement.findOne({
+    profileUserId: targetUserId,
+    skillName: normalized,
+    endorserId: req.user._id,
+  });
+
+  let endorsed;
+  if (existing) {
+    await existing.deleteOne();
+    skill.endorsementsCount = Math.max(0, (skill.endorsementsCount || 0) - 1);
+    endorsed = false;
+  } else {
+    await Endorsement.create({
+      profileUserId: targetUserId,
+      skillName: normalized,
+      endorserId: req.user._id,
+    });
+    skill.endorsementsCount = (skill.endorsementsCount || 0) + 1;
+    endorsed = true;
+
+    const actorProf = await Profile.findOne({ userId: req.user._id }).select('fullName').lean();
+    await createNotification({
+      recipientId: targetUserId,
+      actorId: req.user._id,
+      type: 'endorsement',
+      entityType: 'profile',
+      entityId: req.user._id,
+      message: `${actorProf?.fullName || 'Someone'} endorsed your skill "${skill.name}"`,
+      link: `/in/${profile.slug}`,
+    });
+  }
+
+  await profile.save();
+  res.json({ success: true, endorsed, endorsementsCount: skill.endorsementsCount });
+});
+
