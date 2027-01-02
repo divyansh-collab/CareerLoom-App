@@ -112,3 +112,185 @@ export const fetchFeed = asyncHandler(async (req, res) => {
   res.json({ success: true, ...data });
 });
 
+export const getSinglePost = asyncHandler(async (req, res) => {
+  const post = await Post.findOne({ _id: req.params.id, isDeleted: false }).lean();
+  if (!post) throw new AppError('Post not found.', 404);
+  if (!(await canViewPost(post, req.user))) {
+    throw new AppError('You do not have permission to view this post.', 403, 'FORBIDDEN');
+  }
+  const [enriched] = await enrichPosts([post], req.user?._id);
+  res.json({ success: true, post: enriched });
+});
+
+export const createPost = asyncHandler(async (req, res) => {
+  const typeRaw = asString(req.body.type, 'post');
+  const type = ['post', 'article', 'poll', 'repost', 'document'].includes(typeRaw) ? typeRaw : 'post';
+  const title = asString(req.body.title).trim().slice(0, 200);
+  const content = asString(req.body.content).trim().slice(0, 8000);
+  const visibility = req.body.visibility === 'connections' ? 'connections' : 'anyone';
+  const commentsDisabled = req.body.commentsDisabled === true || req.body.commentsDisabled === 'true';
+  const companyId = typeof req.body.companyId === 'string' && req.body.companyId ? req.body.companyId : null;
+  const groupId = typeof req.body.groupId === 'string' && req.body.groupId ? req.body.groupId : null;
+  const newsletterId = typeof req.body.newsletterId === 'string' && req.body.newsletterId ? req.body.newsletterId : null;
+  const originalPostId = typeof req.body.originalPostId === 'string' && req.body.originalPostId ? req.body.originalPostId : null;
+
+  if (companyId) {
+    const company = await Company.findById(companyId).select('admins').lean();
+    if (!company) throw new AppError('Company not found.', 404);
+    const isAdmin = company.admins.some((a) => String(a.userId) === String(req.user._id));
+    if (!isAdmin && req.user.role !== 'admin') {
+      throw new AppError('Only company admins can post on behalf of this company.', 403);
+    }
+  }
+
+  if (groupId) {
+    const group = await Group.findById(groupId).select('members').lean();
+    if (!group) throw new AppError('Group not found.', 404);
+    const isMember = group.members.some((m) => String(m.userId) === String(req.user._id));
+    if (!isMember) throw new AppError('Join the group before posting.', 403);
+  }
+
+  let newsletterDoc = null;
+  if (newsletterId) {
+    newsletterDoc = await Newsletter.findById(newsletterId);
+    if (!newsletterDoc) throw new AppError('Newsletter not found.', 404);
+    if (String(newsletterDoc.authorId) !== String(req.user._id)) {
+      throw new AppError('Only the newsletter author can publish issues.', 403);
+    }
+  }
+
+  // Verify original post exists and viewer is allowed to repost it (no leaking private posts!)
+  let origPost = null;
+  if (originalPostId) {
+    origPost = await Post.findOne({ _id: originalPostId, isDeleted: false });
+    if (!origPost || !(await canViewPost(origPost, req.user))) {
+      throw new AppError('Original post not available to repost.', 403, 'FORBIDDEN');
+    }
+  }
+
+  // Validate any JSON-provided media URLs
+  const safeInputMedia = [];
+  if (Array.isArray(req.body.media)) {
+    for (const m of req.body.media.slice(0, 6)) {
+      if (m && isSafeUrl(m.url, { allowRelativeUpload: true }) && ['image', 'video', 'document'].includes(m.type)) {
+        safeInputMedia.push({
+          url: m.url,
+          type: m.type,
+          name: asString(m.name).slice(0, 140),
+          caption: asString(m.caption).slice(0, 300),
+        });
+      }
+    }
+  }
+
+  const uploadedMedia = [];
+  if (Array.isArray(req.files) && req.files.length) {
+    for (const file of req.files) {
+      const saved = await saveUploadedFile(file);
+      uploadedMedia.push({ url: saved.url, type: saved.type, name: saved.name });
+    }
+  }
+  const combinedMedia = [...safeInputMedia, ...uploadedMedia].slice(0, 6);
+
+  let parsedPoll = undefined;
+  if (type === 'poll' && req.body.poll) {
+    let pollData;
+    try {
+      pollData = typeof req.body.poll === 'string' ? JSON.parse(req.body.poll) : req.body.poll;
+    } catch {
+      throw new AppError('Invalid poll payload.', 400);
+    }
+    if (!pollData?.question || !Array.isArray(pollData.options) || pollData.options.length < 2) {
+      throw new AppError('Polls require a question and at least 2 options.', 400);
+    }
+    const cleanOptions = pollData.options
+      .filter((o) => typeof o === 'string' && o.trim())
+      .slice(0, 6)
+      .map((text) => ({ text: text.trim().slice(0, 100), votesCount: 0 }));
+    if (cleanOptions.length < 2) throw new AppError('Provide at least 2 valid poll options.', 400);
+    const days = Math.min(30, Math.max(1, Number(pollData.durationDays) || 7));
+    parsedPoll = {
+      question: String(pollData.question).trim().slice(0, 200),
+      options: cleanOptions,
+      expiresAt: new Date(Date.now() + days * 24 * 60 * 60 * 1000),
+      voters: [],
+    };
+  }
+
+  if (!content && !title && !combinedMedia.length && !parsedPoll && !origPost) {
+    throw new AppError('Post cannot be empty.', 400);
+  }
+
+  const hashtags = extractHashtags(`${title} ${content}`);
+  const mentions = await resolveMentions(content);
+
+  const post = await Post.create({
+    authorId: req.user._id,
+    companyId,
+    groupId,
+    newsletterId,
+    type: parsedPoll ? 'poll' : origPost ? 'repost' : type,
+    title,
+    content,
+    media: combinedMedia,
+    poll: parsedPoll,
+    originalPostId: origPost ? origPost._id : null,
+    visibility,
+    hashtags,
+    mentions,
+    commentsDisabled,
+  });
+
+  await syncHashtags(hashtags);
+
+  const authorProfile = await Profile.findOne({ userId: req.user._id }).select('fullName slug').lean();
+
+  if (origPost) {
+    await Post.updateOne({ _id: origPost._id }, { $inc: { repostsCount: 1 } });
+    await createNotification({
+      recipientId: origPost.authorId,
+      actorId: req.user._id,
+      type: 'repost',
+      category: 'my_posts',
+      entityType: 'post',
+      entityId: post._id,
+      message: `${authorProfile?.fullName || 'Someone'} reposted your post`,
+      link: `/posts/${origPost._id}`,
+    });
+  }
+
+  await Promise.all(
+    mentions.map((uid) =>
+      createNotification({
+        recipientId: uid,
+        actorId: req.user._id,
+        type: 'mention',
+        category: 'mentions',
+        entityType: 'post',
+        entityId: post._id,
+        message: `${authorProfile?.fullName || 'Someone'} mentioned you in a post`,
+        link: `/posts/${post._id}`,
+      })
+    )
+  );
+
+  if (newsletterDoc && newsletterDoc.subscribers?.length) {
+    await Promise.all(
+      newsletterDoc.subscribers.map((subId) =>
+        createNotification({
+          recipientId: subId,
+          actorId: req.user._id,
+          type: 'newsletter_issue',
+          entityType: 'newsletter',
+          entityId: newsletterDoc._id,
+          message: `New issue in "${newsletterDoc.title}": ${title || 'Read now'}`,
+          link: `/posts/${post._id}`,
+        })
+      )
+    );
+  }
+
+  const [enriched] = await enrichPosts([post.toObject()], req.user._id);
+  res.status(201).json({ success: true, post: enriched });
+});
+
